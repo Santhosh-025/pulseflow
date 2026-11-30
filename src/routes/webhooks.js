@@ -1,5 +1,6 @@
 const express = require("express");
-const { ingestPaymentEvent, retryFailedEvent } = require("../services/eventService");
+const { publishPaymentEvent } = require("../lib/rabbitmq");
+const { retryFailedEvent } = require("../services/eventService");
 
 const router = express.Router();
 
@@ -27,32 +28,28 @@ router.post("/payment", async (req, res) => {
     }
 
     const { eventId, type, amount } = body;
-    const simulateFailure = body.simulateFailure === true;
-
-    const result = await ingestPaymentEvent({
+    const payload = {
         eventId,
         type,
         amount,
-        simulateFailure
-    });
+        simulateFailure: body.simulateFailure === true,
+        receivedAt: new Date().toISOString()
+    };
 
-    if (result.outcome === "duplicate") {
-        return res.status(200).json({
-            message: "Duplicate event ignored",
-            eventId: result.eventId
+    try {
+        await publishPaymentEvent(payload);
+
+        return res.status(202).json({
+            message: "Event accepted for processing",
+            eventId
+        });
+    } catch (error) {
+        console.error("Failed to publish webhook event:", error.message);
+
+        return res.status(503).json({
+            error: "Message broker unavailable"
         });
     }
-
-    if (result.outcome === "processed") {
-        return res.status(201).json({
-            message: "Event processed successfully",
-            eventId: result.eventId
-        });
-    }
-
-    return res.status(500).json({
-        error: "Internal server error"
-    });
 });
 
 router.post("/retry/:eventId", async (req, res) => {

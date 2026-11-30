@@ -1,5 +1,11 @@
+jest.mock("../lib/rabbitmq", () => ({
+    publishPaymentEvent: jest.fn()
+}));
+
 const request = require("supertest");
 const app = require("../app");
+const { publishPaymentEvent } = require("../lib/rabbitmq");
+const { processQueuedEvent } = require("../services/eventService");
 const {
     pool,
     ensureTestDatabase,
@@ -13,6 +19,8 @@ describe("Payment Webhook API Integration", () => {
     });
 
     beforeEach(async () => {
+        jest.clearAllMocks();
+        publishPaymentEvent.mockResolvedValue(undefined);
         await resetEventsTable();
     });
 
@@ -21,7 +29,7 @@ describe("Payment Webhook API Integration", () => {
     });
 
     describe("POST /webhooks/payment", () => {
-        test("creates and processes a valid payment event", async () => {
+        test("accepts valid payment event with 202 and publishes to RabbitMQ without sync DB processing", async () => {
             const payload = {
                 eventId: "evt_valid_001",
                 type: "payment.succeeded",
@@ -32,28 +40,26 @@ describe("Payment Webhook API Integration", () => {
                 .post("/webhooks/payment")
                 .send(payload);
 
-            expect(response.status).toBe(201);
+            expect(response.status).toBe(202);
             expect(response.body).toEqual({
-                message: "Event processed successfully",
+                message: "Event accepted for processing",
                 eventId: "evt_valid_001"
             });
 
-            const dbResult = await pool.query(
-                `SELECT event_id, event_type, amount, status, error_message, retry_count
-                 FROM processed_events
-                 WHERE event_id = $1`,
-                ["evt_valid_001"]
+            expect(publishPaymentEvent).toHaveBeenCalledTimes(1);
+            expect(publishPaymentEvent).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    eventId: "evt_valid_001",
+                    type: "payment.succeeded",
+                    amount: 149.99,
+                    simulateFailure: false,
+                    receivedAt: expect.any(String)
+                })
             );
 
-            expect(dbResult.rowCount).toBe(1);
-            expect(dbResult.rows[0]).toEqual({
-                event_id: "evt_valid_001",
-                event_type: "payment.succeeded",
-                amount: "149.99",
-                status: "processed",
-                error_message: null,
-                retry_count: 0
-            });
+            // Business processing must happen asynchronously in the worker, not in the HTTP path.
+            const countResult = await pool.query("SELECT COUNT(*)::int AS count FROM processed_events");
+            expect(countResult.rows[0].count).toBe(0);
         });
 
         test.each([
@@ -72,70 +78,23 @@ describe("Payment Webhook API Integration", () => {
             expect(response.body).toEqual({
                 error: "Valid eventId, type, and non-negative amount are required"
             });
-
-            const countResult = await pool.query("SELECT COUNT(*)::int AS count FROM processed_events");
-            expect(countResult.rows[0].count).toBe(0);
+            expect(publishPaymentEvent).not.toHaveBeenCalled();
         });
 
-        test("ignores duplicate eventId and stores only 1 row", async () => {
-            const payload = {
-                eventId: "evt_dup_001",
-                type: "payment.succeeded",
-                amount: 25
-            };
-
-            const first = await request(app)
-                .post("/webhooks/payment")
-                .send(payload);
-            expect(first.status).toBe(201);
-
-            const second = await request(app)
-                .post("/webhooks/payment")
-                .send(payload);
-
-            expect(second.status).toBe(200);
-            expect(second.body).toEqual({
-                message: "Duplicate event ignored",
-                eventId: "evt_dup_001"
-            });
-
-            const countResult = await pool.query(
-                "SELECT COUNT(*)::int AS count FROM processed_events WHERE event_id = $1",
-                ["evt_dup_001"]
-            );
-            expect(countResult.rows[0].count).toBe(1);
-        });
-
-        test("persists failed status and error_message when simulateFailure is true", async () => {
-            const payload = {
-                eventId: "evt_fail_001",
-                type: "payment.failed",
-                amount: 75.5,
-                simulateFailure: true
-            };
+        test("returns 503 when RabbitMQ publish fails", async () => {
+            publishPaymentEvent.mockRejectedValueOnce(new Error("Broker connection closed"));
 
             const response = await request(app)
                 .post("/webhooks/payment")
-                .send(payload);
+                .send({
+                    eventId: "evt_broker_down_001",
+                    type: "payment.succeeded",
+                    amount: 25
+                });
 
-            expect(response.status).toBe(500);
+            expect(response.status).toBe(503);
             expect(response.body).toEqual({
-                error: "Internal server error"
-            });
-
-            const dbResult = await pool.query(
-                `SELECT event_id, status, error_message, retry_count
-                 FROM processed_events
-                 WHERE event_id = $1`,
-                ["evt_fail_001"]
-            );
-
-            expect(dbResult.rowCount).toBe(1);
-            expect(dbResult.rows[0]).toEqual({
-                event_id: "evt_fail_001",
-                status: "failed",
-                error_message: "Simulated processing failure",
-                retry_count: 0
+                error: "Message broker unavailable"
             });
         });
     });
@@ -153,13 +112,11 @@ describe("Payment Webhook API Integration", () => {
         });
 
         test("returns 409 when event is already processed", async () => {
-            await request(app)
-                .post("/webhooks/payment")
-                .send({
-                    eventId: "evt_processed_001",
-                    type: "payment.succeeded",
-                    amount: 40
-                });
+            await processQueuedEvent({
+                eventId: "evt_processed_001",
+                type: "payment.succeeded",
+                amount: 40
+            });
 
             const response = await request(app)
                 .post("/webhooks/retry/evt_processed_001")
@@ -173,14 +130,11 @@ describe("Payment Webhook API Integration", () => {
         });
 
         test("retries a failed event and succeeds when simulateFailure is false", async () => {
-            await request(app)
-                .post("/webhooks/payment")
-                .send({
-                    eventId: "evt_retry_ok_001",
-                    type: "payment.succeeded",
-                    amount: 99,
-                    simulateFailure: true
-                });
+            await pool.query(
+                `INSERT INTO processed_events (event_id, event_type, amount, status, error_message, retry_count)
+                 VALUES ($1, $2, $3, 'failed', 'Simulated processing failure', 0)`,
+                ["evt_retry_ok_001", "payment.succeeded", 99]
+            );
 
             const retryResponse = await request(app)
                 .post("/webhooks/retry/evt_retry_ok_001")
@@ -208,14 +162,11 @@ describe("Payment Webhook API Integration", () => {
         });
 
         test("retries a failed event even when request body is omitted", async () => {
-            await request(app)
-                .post("/webhooks/payment")
-                .send({
-                    eventId: "evt_retry_nobody_001",
-                    type: "payment.succeeded",
-                    amount: 15,
-                    simulateFailure: true
-                });
+            await pool.query(
+                `INSERT INTO processed_events (event_id, event_type, amount, status, error_message, retry_count)
+                 VALUES ($1, $2, $3, 'failed', 'Simulated processing failure', 0)`,
+                ["evt_retry_nobody_001", "payment.succeeded", 15]
+            );
 
             const retryResponse = await request(app)
                 .post("/webhooks/retry/evt_retry_nobody_001");
@@ -229,14 +180,11 @@ describe("Payment Webhook API Integration", () => {
         });
 
         test("enforces the 3-attempt retry limit with HTTP 429", async () => {
-            await request(app)
-                .post("/webhooks/payment")
-                .send({
-                    eventId: "evt_retry_limit_001",
-                    type: "payment.succeeded",
-                    amount: 120,
-                    simulateFailure: true
-                });
+            await pool.query(
+                `INSERT INTO processed_events (event_id, event_type, amount, status, error_message, retry_count)
+                 VALUES ($1, $2, $3, 'failed', 'Simulated processing failure', 0)`,
+                ["evt_retry_limit_001", "payment.succeeded", 120]
+            );
 
             for (let attempt = 1; attempt <= 3; attempt++) {
                 const res = await request(app)

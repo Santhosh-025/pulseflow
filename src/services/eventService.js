@@ -158,9 +158,88 @@ async function retryFailedEvent({ eventId, simulateFailure = false }) {
     }
 }
 
+/**
+ * Processes a queued webhook event idempotently using PostgreSQL transactions
+ * and row-level locking (`FOR UPDATE`).
+ */
+async function processQueuedEvent({ eventId, type, amount, simulateFailure = false }) {
+    let client;
+
+    try {
+        client = await pool.connect();
+        await client.query("BEGIN");
+
+        await client.query(
+            `INSERT INTO processed_events
+                (event_id, event_type, amount, status)
+             VALUES ($1, $2, $3, 'received')
+             ON CONFLICT (event_id) DO NOTHING`,
+            [eventId, type, amount]
+        );
+
+        const result = await client.query(
+            `SELECT event_id, status, retry_count
+             FROM processed_events
+             WHERE event_id = $1
+             FOR UPDATE`,
+            [eventId]
+        );
+
+        const event = result.rows[0];
+
+        if (event.status === "processed") {
+            await client.query("COMMIT");
+            return { outcome: "duplicate", eventId };
+        }
+
+        if (event.status === "failed" && event.retry_count >= MAX_RETRIES) {
+            await client.query("COMMIT");
+            return {
+                outcome: "dlq_exhausted",
+                eventId,
+                retryCount: event.retry_count
+            };
+        }
+
+        try {
+            await processEvent(client, eventId, simulateFailure);
+            await client.query("COMMIT");
+
+            return { outcome: "processed", eventId };
+        } catch (processingError) {
+            const updated = await client.query(
+                `UPDATE processed_events
+                 SET status = 'failed',
+                     error_message = $2,
+                     retry_count = retry_count + 1
+                 WHERE event_id = $1
+                 RETURNING retry_count`,
+                [eventId, processingError.message]
+            );
+
+            await client.query("COMMIT");
+
+            return {
+                outcome: "failed",
+                eventId,
+                retryCount: updated.rows[0].retry_count,
+                errorMessage: processingError.message
+            };
+        }
+    } catch (error) {
+        if (client) {
+            await client.query("ROLLBACK").catch(() => {});
+        }
+        throw error;
+    } finally {
+        if (client) client.release();
+    }
+}
+
 module.exports = {
     MAX_RETRIES,
     processEvent,
     ingestPaymentEvent,
+    processQueuedEvent,
     retryFailedEvent
 };
