@@ -155,7 +155,7 @@ app.post("/webhooks/retry/:eventId", async (req, res) => {
             await processEvent(
                 client,
                 eventId,
-                req.body.simulateFailure === true
+                req.body?.simulateFailure === true
             );
 
             await client.query(
