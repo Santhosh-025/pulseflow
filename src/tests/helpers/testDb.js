@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { Pool } = require("pg");
-const pool = require("../../db");
+const pool = require("../../lib/db");
 
 const SCHEMA_PATH = path.resolve(__dirname, "../../db/schema.sql");
 

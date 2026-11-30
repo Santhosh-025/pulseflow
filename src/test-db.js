@@ -1,5 +1,5 @@
 
-const pool = require("./db");
+const pool = require("./lib/db");
 
 async function testConnection() {
     try {
