@@ -13,7 +13,8 @@ const {
     pool,
     ensureTestDatabase,
     resetEventsTable,
-    closeTestPool
+    closeTestPool,
+    startFailingRedisServer
 } = require("./helpers/testDb");
 
 function createMockChannel() {
@@ -138,8 +139,9 @@ describe("Background Worker Integration (PostgreSQL + Redis + Retry/DLQ)", () =>
         testCacheKeys.push(`${redisLib.PROCESSED_KEY_PREFIX}${eventId}`);
 
         await redisLib.closeRedis();
+        const failingRedis = await startFailingRedisServer();
         const originalUrl = process.env.REDIS_URL;
-        process.env.REDIS_URL = "redis://127.0.0.1:6399";
+        process.env.REDIS_URL = failingRedis.url;
 
         const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -165,6 +167,7 @@ describe("Background Worker Integration (PostgreSQL + Redis + Retry/DLQ)", () =>
                 process.env.REDIS_URL = originalUrl;
             }
             await redisLib.closeRedis();
+            await failingRedis.close();
         }
     });
 

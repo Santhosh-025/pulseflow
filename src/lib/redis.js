@@ -99,7 +99,7 @@ async function closeRedis() {
     const current = client;
     client = null;
 
-    if (current.status === "ready" || current.status === "connect" || current.status === "connecting") {
+    if (current.status === "ready") {
         await current.quit().catch(() => {
             current.disconnect();
         });

@@ -105,19 +105,46 @@ async function handleMessage(ch, msg) {
     }
 }
 
-async function startWorker() {
+async function startConsumer({ prefetch = 1 } = {}) {
     const { channel } = await connectRabbitMQ();
-    await channel.prefetch(1);
+    await channel.prefetch(prefetch);
+
+    const inFlight = new Set();
 
     console.log(`PulseFlow worker listening on queue "${QUEUES.MAIN}"...`);
 
     const { consumerTag } = await channel.consume(
         QUEUES.MAIN,
         (msg) => {
-            handleMessage(channel, msg);
+            const task = Promise.resolve(handleMessage(channel, msg)).finally(() => {
+                inFlight.delete(task);
+            });
+            inFlight.add(task);
         },
         { noAck: false }
     );
+
+    async function waitForIdle() {
+        while (inFlight.size > 0) {
+            await Promise.allSettled([...inFlight]);
+        }
+    }
+
+    async function stop() {
+        await channel.cancel(consumerTag).catch(() => {});
+        await waitForIdle();
+    }
+
+    return {
+        channel,
+        consumerTag,
+        waitForIdle,
+        stop
+    };
+}
+
+async function startWorker() {
+    const consumer = await startConsumer({ prefetch: 1 });
 
     let shuttingDown = false;
 
@@ -126,7 +153,7 @@ async function startWorker() {
         shuttingDown = true;
 
         console.log(`Worker received ${signal}, shutting down gracefully...`);
-        await channel.cancel(consumerTag).catch(() => {});
+        await consumer.stop();
         await closeRabbitMQ().catch(() => {});
         await closeRedis().catch(() => {});
         await pool.end().catch(() => {});
@@ -149,5 +176,6 @@ if (require.main === module) {
 
 module.exports = {
     handleMessage,
+    startConsumer,
     startWorker
 };
